@@ -1,0 +1,59 @@
+name: Сборка APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Найти проект (или распаковать zip)
+        run: |
+          zip=$(for z in *.zip; do [ -f "$z" ] && unzip -l "$z" | grep -q 'settings.gradle.kts' && echo "$z"; done | sort -V | tail -n1)
+          root="$PWD"
+          if [ -n "$zip" ]; then
+            root="$RUNNER_TEMP/src"; mkdir -p "$root"; unzip -q -o "$zip" -d "$root"
+            echo "Собираю из архива: $zip"
+          fi
+          settings=$(find "$root" -maxdepth 4 -name settings.gradle.kts | awk '{print length($0) " " $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          if [ -z "$settings" ]; then
+            ls -la
+            echo "::error::Проект не найден. Загрузи архив loopi-project-partN.zip в корень репозитория."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$settings")" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v5
+        with: { gradle-version: '8.11.1' }
+      - name: Ключ подписи из секретов
+        env:
+          KEY_B64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEY_B64" ]; then
+            echo "$KEY_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/loopi.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/loopi.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Секрет KEYSTORE_BASE64 не задан: этот APK нельзя будет обновить следующей сборкой"
+          fi
+      - name: Тесты и сборка
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -o pipefail
+          gradle -p "$PROJECT_DIR" testDebugUnitTest assembleRelease --stacktrace 2>&1 | tee build.log
+      - name: Показать ошибки на странице сборки
+        if: failure()
+        run: |
+          grep -A1 -E '^e: |^ERROR:| FAILED$|What went wrong' build.log | grep -v '^--' | head -n 10 | while IFS= read -r line; do echo "::error::$line"; done
+      - name: Подготовить APK
+        run: cp "$PROJECT_DIR"/app/build/outputs/apk/release/app-release.apk Loopi.apk
+      - uses: actions/upload-artifact@v6
+        with: { name: Loopi-apk, path: Loopi.apk }
+      - name: Выложить в Releases (скачивается прямо с телефона)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${GITHUB_RUN_NUMBER}" Loopi.apk --title "Loopi, сборка ${GITHUB_RUN_NUMBER}" --notes "Скачай Loopi.apk и установи."
